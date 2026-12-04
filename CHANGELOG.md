@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Bound requests and shutdown waits when a file lease helper stops responding.
+- Add opt-in sharing of macOS RAM volumes across exporters with the same owner.
+
 ## [0.2.0] - 2026-11-11
 
 ### Upgrading from 0.1

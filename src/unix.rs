@@ -4,6 +4,7 @@ use super::*;
 use crate::error::{ErrorKind, tagged};
 use std::{
     io::{Read, Write},
+    net::Shutdown,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{fs::PermissionsExt, net::UnixStream},
@@ -123,7 +124,11 @@ impl Keeper {
         self.child.as_ref().unwrap().id()
     }
 
-    pub(super) fn spawn(owner: u32, executable: Option<&Path>) -> io::Result<Self> {
+    pub(super) fn spawn(
+        owner: u32,
+        executable: Option<&Path>,
+        #[cfg(target_os = "macos")] share_with_owner: bool,
+    ) -> io::Result<Self> {
         let _span = super::profiling::Span::new("lease.helper_spawn");
         valid_pid(owner)?;
         #[cfg(target_os = "macos")]
@@ -166,7 +171,11 @@ impl Keeper {
             }
         };
         #[cfg(target_os = "macos")]
-        let pool = super::volume_pool::Pool::get(&executable)?;
+        let pool = if share_with_owner {
+            super::volume_pool::Pool::get_for_owner(&executable, &owner_info)?
+        } else {
+            super::volume_pool::Pool::get(&executable)?
+        };
         #[cfg(target_os = "macos")]
         let volume_channel = above_stdio(pool.connect()?)?;
         let mut command = Command::new(executable);
@@ -209,24 +218,27 @@ impl Keeper {
         filename: Option<&str>,
     ) -> io::Result<PathBuf> {
         let _span = super::profiling::Span::new("lease.allocate");
-        let stream = &mut self.stream;
         if self.handed_off {
             return Err(tagged(
                 ErrorKind::HandedOff,
                 "File lease has been handed off",
             ));
         }
-        if let Some(filename) = filename {
-            protocol::write_named_allocation(stream, bytes, filename)?;
-        } else {
-            protocol::write_allocation(stream, bytes, suffix)?;
-        }
-        let path = protocol::KEEPER_REPLY.read(stream)?.map_err(|message| {
-            tagged(
-                ErrorKind::Storage,
-                format!("File keeper could not allocate secret storage: {message}"),
-            )
-        })?;
+        let path = self
+            .request(|stream| {
+                if let Some(filename) = filename {
+                    protocol::write_named_allocation(stream, bytes, filename)?;
+                } else {
+                    protocol::write_allocation(stream, bytes, suffix)?;
+                }
+                protocol::KEEPER_REPLY.read(stream)
+            })?
+            .map_err(|message| {
+                tagged(
+                    ErrorKind::Storage,
+                    format!("File keeper could not allocate secret storage: {message}"),
+                )
+            })?;
         if path.is_empty() {
             return Err(tagged(
                 ErrorKind::Storage,
@@ -241,11 +253,12 @@ impl Keeper {
             .to_str()
             .filter(|path| path.len() <= MAX_MESSAGE_BYTES)
             .ok_or_else(|| tagged(ErrorKind::Release, "Path does not belong to this lease"))?;
-        let stream = &mut self.stream;
-        stream.write_all(&[RELEASE])?;
-        protocol::write_string(stream, path)?;
-        protocol::read_ack(stream, || {
-            tagged(ErrorKind::Release, "File lease release failed")
+        self.request(|stream| {
+            stream.write_all(&[RELEASE])?;
+            protocol::write_string(stream, path)?;
+            protocol::read_ack(stream, || {
+                tagged(ErrorKind::Release, "File lease release failed")
+            })
         })
     }
 
@@ -253,12 +266,13 @@ impl Keeper {
         if let Some(pid) = owner {
             valid_pid(pid)?;
         }
-        let stream = &mut self.stream;
         if !self.handed_off || owner.is_some() {
-            stream.write_all(&[HANDOFF])?;
-            stream.write_all(&owner.unwrap_or(0).to_le_bytes())?;
-            protocol::read_ack(stream, || {
-                tagged(ErrorKind::Handoff, "File lease handoff failed")
+            self.request(|stream| {
+                stream.write_all(&[HANDOFF])?;
+                stream.write_all(&owner.unwrap_or(0).to_le_bytes())?;
+                protocol::read_ack(stream, || {
+                    tagged(ErrorKind::Handoff, "File lease handoff failed")
+                })
             })?;
             self.handed_off = true;
             #[cfg(target_os = "macos")]
@@ -266,19 +280,41 @@ impl Keeper {
         }
         Ok(())
     }
+
+    fn request<T>(
+        &mut self,
+        operation: impl FnOnce(&mut UnixStream) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let result = operation(&mut self.stream);
+        if result.as_ref().is_err_and(helper::is_timeout) {
+            // A partial request or reply leaves the stream out of sync. Retire
+            // this keeper so later requests cannot use that stream.
+            let _ = self.stream.shutdown(Shutdown::Both);
+            if let Some(child) = self.child.take() {
+                helper::kill_and_reap(child);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "File lease helper request timed out",
+            ));
+        }
+        result
+    }
 }
 
 impl Drop for Keeper {
     fn drop(&mut self) {
         let _span = super::profiling::Span::new("lease.cleanup");
-        if let Some(mut child) = self.child.take() {
+        if let Some(child) = self.child.take() {
             if self.handed_off {
                 reap_when_exited(child);
             } else {
                 // Graceful shutdown also revokes macOS pool paths. If the keeper
                 // was killed, the pool revokes its scope when the channel closes.
+                let _ = self.stream.set_nonblocking(true);
                 let _ = self.stream.write_all(&[CLOSE]);
-                let _ = child.wait();
+                let _ = self.stream.shutdown(Shutdown::Write);
+                helper::wait_for_cleanup(child);
             }
         }
     }
@@ -485,5 +521,46 @@ impl Drop for OwnerWatch {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stopped_keeper_times_out_and_revokes_its_files() {
+        let mut keeper = Keeper::spawn(
+            std::process::id(),
+            None,
+            #[cfg(target_os = "macos")]
+            false,
+        )
+        .unwrap();
+        let path = keeper
+            .materialize(b"stopped-keeper-test", "", None)
+            .unwrap();
+        keeper
+            .stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let pid = keeper.pid() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
+            pid
+        );
+        assert!(libc::WIFSTOPPED(status));
+
+        let error = keeper.handoff_to(None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(keeper.child.is_none());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!path.exists());
     }
 }
