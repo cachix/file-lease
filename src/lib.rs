@@ -41,6 +41,8 @@ mod volume_pool;
 pub struct FileLease {
     owner: u32,
     executable: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    share_with_owner: bool,
     keeper: Arc<Mutex<Option<platform::Keeper>>>,
 }
 
@@ -128,6 +130,8 @@ impl FileLease {
         Self {
             owner,
             executable: None,
+            #[cfg(target_os = "macos")]
+            share_with_owner: false,
             keeper: Arc::new(Mutex::new(None)),
         }
     }
@@ -136,6 +140,23 @@ impl FileLease {
     /// deployment. Set this before cloning the lease.
     pub fn with_helper_executable(mut self, executable: impl Into<PathBuf>) -> Self {
         self.executable = Some(executable.into());
+        self
+    }
+
+    /// Reuse storage across exporters creating leases for this owner on macOS.
+    ///
+    /// The volume manager listens in a private per-user directory while at
+    /// least one lease is active. Each lease still revokes its own files.
+    /// This option has no effect on other platforms. Set it before cloning.
+    pub fn with_owner_pool(self) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                share_with_owner: true,
+                ..self
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         self
     }
 
@@ -162,8 +183,13 @@ impl FileLease {
         let mut keeper = self.lock()?;
         if keeper.is_none() {
             *keeper = Some(
-                platform::Keeper::spawn(self.owner, self.executable.as_deref())
-                    .map_err(|error| Error::from_io(error, ErrorKind::Helper))?,
+                platform::Keeper::spawn(
+                    self.owner,
+                    self.executable.as_deref(),
+                    #[cfg(target_os = "macos")]
+                    self.share_with_owner,
+                )
+                .map_err(|error| Error::from_io(error, ErrorKind::Helper))?,
             );
         }
         let path = keeper

@@ -1,5 +1,7 @@
 //! Inherited-channel macOS volume manager. The public lease protocol and
 //! owner watchers remain in each individual lease helper.
+mod rendezvous;
+
 use super::helper;
 #[cfg(target_os = "linux")]
 use super::linux::Storage;
@@ -15,11 +17,12 @@ use rustix::net::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     io::{self, IoSlice, IoSliceMut, Read, Write},
     mem::MaybeUninit,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-        unix::net::UnixStream,
+        unix::net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -30,9 +33,11 @@ use std::{
 };
 
 const CONTROL: &str = "_FILE_LEASE_VOLUME_CONTROL";
+const LISTENER: &str = "_FILE_LEASE_VOLUME_LISTENER";
+const ENDPOINT: &str = "_FILE_LEASE_VOLUME_ENDPOINT";
 #[cfg(target_os = "macos")]
 const CHANNEL: &str = "_FILE_LEASE_VOLUME_CHANNEL";
-const READY: &[u8; 4] = b"FLV2";
+const READY: &[u8; 4] = b"FLV3";
 // XNU installs every received right before copying control data to userspace.
 // Truncation can therefore leak descriptors whose numbers were never returned.
 // Cover XNU's UIPC_MAX_CMSG_FD bound, then reject extra rights after owning them.
@@ -69,6 +74,30 @@ impl Pool {
                 return Ok(pool);
             }
         }
+        let pool = Self::spawn(executable, None)?;
+        pools.insert(key, Arc::downgrade(&pool));
+        Ok(pool)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn get_for_owner(
+        executable: &Path,
+        owner: &libc::proc_bsdinfo,
+    ) -> io::Result<Arc<Self>> {
+        let name = format!(
+            "p{}-{:x}-{:x}-{}",
+            owner.pbi_pid,
+            owner.pbi_start_tvsec,
+            owner.pbi_start_tvusec,
+            env!("CARGO_PKG_VERSION")
+        );
+        rendezvous::connect(executable, &rendezvous::runtime_root()?, &name)
+    }
+
+    fn spawn(
+        executable: &Path,
+        registration: Option<(UnixListener, &Path)>,
+    ) -> io::Result<Arc<Self>> {
         let (mut control, remote) = UnixStream::pair()?;
         let remote = helper::above_stdio(remote)?;
         let fd = remote.as_raw_fd();
@@ -77,14 +106,21 @@ impl Pool {
             .env(CONTROL, fd.to_string())
             // Old test helpers use this descriptor to advertise their version.
             .env("_FILE_LEASE_KEEPER_SOCKET", fd.to_string());
-        let child = helper::spawn(&mut command, vec![remote.into()], &mut control, READY)?;
-        let pool = Arc::new(Self {
+        let detached = registration.is_some();
+        let mut inherited = vec![remote.into()];
+        if let Some((listener, endpoint)) = registration {
+            let listener = helper::above_stdio(listener)?;
+            command
+                .env(LISTENER, listener.as_raw_fd().to_string())
+                .env(ENDPOINT, endpoint);
+            inherited.push(listener.into());
+        }
+        let child = helper::spawn(&mut command, inherited, &mut control, READY)?;
+        Ok(Arc::new(Self {
             control: Mutex::new(Some(control)),
             child: Mutex::new(Some(child)),
-            detached: AtomicBool::new(false),
-        });
-        pools.insert(key, Arc::downgrade(&pool));
-        Ok(pool)
+            detached: AtomicBool::new(detached),
+        }))
     }
 
     pub(crate) fn connect(&self) -> io::Result<OwnedFd> {
@@ -121,12 +157,12 @@ impl Drop for Pool {
             drop(control.take());
         }
         if let Ok(child) = self.child.get_mut()
-            && let Some(mut child) = child.take()
+            && let Some(child) = child.take()
         {
             if self.detached.load(Ordering::Acquire) {
                 helper::reap_when_exited(child);
             } else {
-                let _ = child.wait();
+                helper::wait_for_cleanup(child);
             }
         }
     }
@@ -200,35 +236,50 @@ impl RemoteStorage {
             .map_err(io::Error::other)?;
         // The launcher transfers this private channel exclusively to the scope.
         let stream = UnixStream::from(unsafe { helper::take_inherited(fd)? });
+        helper::configure_channel(&stream)?;
         Ok(Self {
             stream: Some(stream),
         })
     }
     pub(crate) fn materialize(&mut self, bytes: &[u8], suffix: &str) -> io::Result<PathBuf> {
-        let stream = self
-            .stream
-            .as_mut()
-            .ok_or_else(|| io::Error::other("Volume scope closed"))?;
-        write_allocation(stream, bytes, suffix)?;
-        SCOPE_REPLY
-            .read(stream)?
-            .map(PathBuf::from)
-            .map_err(io::Error::other)
+        self.request(|stream| {
+            write_allocation(stream, bytes, suffix)?;
+            SCOPE_REPLY
+                .read(stream)?
+                .map(PathBuf::from)
+                .map_err(io::Error::other)
+        })
     }
+
     pub(crate) fn release(&mut self, path: &Path) -> io::Result<()> {
         let path = path
             .to_str()
             .ok_or_else(|| io::Error::other("Non-UTF-8 volume path"))?;
+        self.request(|stream| {
+            stream.write_all(&[RELEASE])?;
+            write_string(stream, path)?;
+            read_ack(stream, || {
+                io::Error::other("Path does not belong to this volume scope")
+            })
+        })
+    }
+
+    fn request<T>(
+        &mut self,
+        operation: impl FnOnce(&mut UnixStream) -> io::Result<T>,
+    ) -> io::Result<T> {
         let stream = self
             .stream
             .as_mut()
             .ok_or_else(|| io::Error::other("Volume scope closed"))?;
-        stream.write_all(&[RELEASE])?;
-        write_string(stream, path)?;
-        read_ack(stream, || {
-            io::Error::other("Path does not belong to this volume scope")
-        })
+        let result = operation(stream);
+        if result.as_ref().is_err_and(helper::is_timeout) {
+            // Closing the scope lets the manager clean it up if it resumes.
+            self.stream.take();
+        }
+        result
     }
+
     pub(crate) fn cleanup(&mut self) -> io::Result<()> {
         if let Some(mut stream) = self.stream.take() {
             stream.write_all(&[CLOSE])?;
@@ -315,10 +366,14 @@ struct State {
     storage: VolumeSet,
     // The controller and each scope keep the manager alive until disconnect.
     connections: usize,
+    endpoint: Option<PathBuf>,
 }
 fn disconnect(state: &mut State) {
     state.connections -= 1;
     if state.connections == 0 {
+        if let Some(endpoint) = state.endpoint.take() {
+            let _ = fs::remove_file(endpoint);
+        }
         let result = state.storage.cleanup();
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
@@ -337,35 +392,78 @@ pub(crate) fn maybe_run() -> Option<i32> {
 fn run(fd: &str) -> io::Result<()> {
     let fd: i32 = fd.parse().map_err(io::Error::other)?;
     // The launcher transfers this private channel exclusively to the manager.
-    let mut control = UnixStream::from(unsafe { helper::take_inherited(fd)? });
+    let control = UnixStream::from(unsafe { helper::take_inherited(fd)? });
     // The manager handles payloads, so disable ordinary process core dumps.
     helper::disable_core_dumps()?;
     let state = Arc::new(Mutex::new(State {
         storage: VolumeSet::default(),
         connections: 1,
+        endpoint: std::env::var_os(ENDPOINT).map(PathBuf::from),
     }));
-    helper::write_ready(&mut control, READY)?;
-    while let Some(channel) = receive_fd(&control)? {
-        state
-            .lock()
-            .map_err(|_| io::Error::other("Volume state poisoned"))?
-            .connections += 1;
+    if let Some(listener) = std::env::var_os(LISTENER) {
+        let listener = listener
+            .to_str()
+            .ok_or_else(|| io::Error::other("Invalid pool listener"))?;
+        let fd: i32 = listener.parse().map_err(io::Error::other)?;
+        let listener = UnixListener::from(unsafe { helper::take_inherited(fd)? });
         let shared = state.clone();
         std::thread::Builder::new()
-            .name("volume-scope".into())
-            .spawn(move || serve(channel, shared))?;
-        write_ack(&mut control, true)?;
+            .name("volume-listener".into())
+            .spawn(move || {
+                for control in listener.incoming() {
+                    let control = match control {
+                        Ok(control) => control,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            continue;
+                        }
+                    };
+                    let Ok(mut guard) = shared.lock() else {
+                        std::process::exit(1)
+                    };
+                    let state = shared.clone();
+                    if std::thread::Builder::new()
+                        .name("volume-controller".into())
+                        .spawn(move || serve_controller(control, state))
+                        .is_ok()
+                    {
+                        guard.connections += 1;
+                    }
+                }
+            })?;
     }
-    let mut state_guard = state
-        .lock()
-        .map_err(|_| io::Error::other("Volume state poisoned"))?;
-    disconnect(&mut state_guard);
-    drop(state_guard);
-    // Live scopes remain after the launcher exits or drops handed-off leases.
+    serve_controller(control, state);
     loop {
         std::thread::park();
     }
 }
+
+fn serve_controller(mut control: UnixStream, state: Arc<Mutex<State>>) {
+    let _ = (|| -> io::Result<()> {
+        helper::configure_channel(&control)?;
+        // An idle controller may open more scopes much later.
+        control.set_read_timeout(None)?;
+        helper::write_ready(&mut control, READY)?;
+        while let Some(channel) = receive_fd(&control)? {
+            let mut guard = state
+                .lock()
+                .map_err(|_| io::Error::other("Volume state poisoned"))?;
+            let shared = state.clone();
+            std::thread::Builder::new()
+                .name("volume-scope".into())
+                .spawn(move || serve(channel, shared))?;
+            guard.connections += 1;
+            drop(guard);
+            write_ack(&mut control, true)?;
+        }
+        Ok(())
+    })();
+    if let Ok(mut guard) = state.lock() {
+        disconnect(&mut guard);
+    }
+}
+
 fn serve(channel: OwnedFd, state: Arc<Mutex<State>>) {
     let mut stream = UnixStream::from(channel);
     let mut paths = HashSet::new();
@@ -464,6 +562,97 @@ mod tests {
     }
 
     #[test]
+    fn independently_connected_exporters_share_a_volume_until_the_last_scope_closes() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("pools");
+        let name = "owner-pool";
+        let executable = std::env::current_exe().unwrap();
+        let first = rendezvous::connect(&executable, &root, name).unwrap();
+        let mut first_scope = remote(&first);
+        let first_path = first_scope
+            .materialize(b"previous environment", "")
+            .unwrap();
+        drop(first);
+
+        let second = rendezvous::connect(&executable, &root, name).unwrap();
+        assert!(second.child.lock().unwrap().is_none());
+        let mut second_scope = remote(&second);
+        let second_path = second_scope.materialize(b"next environment", "").unwrap();
+        assert_eq!(first_path.parent(), second_path.parent());
+        assert_eq!(std::fs::read(&first_path).unwrap(), b"previous environment");
+
+        first_scope.cleanup().unwrap();
+        assert!(!first_path.exists());
+        assert_eq!(std::fs::read(&second_path).unwrap(), b"next environment");
+        second_scope.cleanup().unwrap();
+        drop(second);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while root.join(name).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!root.join(name).exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn owner_pool_exporter_child() {
+        let Ok(owner) = std::env::var("FILE_LEASE_TEST_POOL_OWNER") else {
+            return;
+        };
+        let lease = crate::FileLease::new(owner.parse().unwrap()).with_owner_pool();
+        let data = std::env::var("FILE_LEASE_TEST_POOL_DATA").unwrap();
+        let file = lease.materialize(data.as_bytes()).unwrap();
+        lease.handoff().unwrap();
+        fs::write(
+            std::env::var_os("FILE_LEASE_TEST_POOL_PATH").unwrap(),
+            file.path().as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exports_from_separate_processes_reuse_the_same_owners_ram_volume() {
+        use std::{
+            os::unix::ffi::OsStringExt,
+            time::{Duration, Instant},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("exported-path");
+        let mut owner = Command::new("sleep").arg("60").spawn().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let export = |data: &str| {
+            assert!(
+                Command::new(&executable)
+                    .args(["--exact", "volume_pool::tests::owner_pool_exporter_child"])
+                    .env("FILE_LEASE_TEST_POOL_OWNER", owner.id().to_string())
+                    .env("FILE_LEASE_TEST_POOL_DATA", data)
+                    .env("FILE_LEASE_TEST_POOL_PATH", &path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            PathBuf::from(std::ffi::OsString::from_vec(fs::read(&path).unwrap()))
+        };
+        let first = export("before reload");
+        let second = export("after reload");
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), second.parent());
+        assert_eq!(fs::read(&first).unwrap(), b"before reload");
+        assert_eq!(fs::read(&second).unwrap(), b"after reload");
+
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (first.exists() || second.exists()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!first.exists());
+        assert!(!second.exists());
+    }
+
+    #[test]
     fn scopes_cannot_release_each_others_files_and_eof_revokes_only_one_scope() {
         let executable = std::env::current_exe().unwrap();
         let pool = Pool::get(&executable).unwrap();
@@ -495,6 +684,7 @@ mod tests {
         let state = Mutex::new(State {
             storage: VolumeSet::default(),
             connections: 1,
+            endpoint: None,
         });
         let path = state
             .lock()

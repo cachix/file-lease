@@ -53,6 +53,7 @@ pub(crate) fn spawn(
     stream: &mut UnixStream,
     expected: &[u8; 4],
 ) -> io::Result<Child> {
+    configure_channel(stream)?;
     spawn_with_timeout(
         command,
         inherited,
@@ -60,6 +61,37 @@ pub(crate) fn spawn(
         expected,
         Duration::from_secs(10),
     )
+}
+
+pub(crate) fn configure_channel(stream: &UnixStream) -> io::Result<()> {
+    // Operations on macOS can wait for RAM-disk setup and recovery.
+    let timeout = Duration::from_secs(if cfg!(target_os = "macos") { 150 } else { 10 });
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(timeout))
+}
+
+pub(crate) fn is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+pub(crate) fn kill_and_reap(mut child: Child) {
+    let _ = child.kill();
+    reap_when_exited(child);
+}
+
+pub(crate) fn wait_for_cleanup(mut child: Child) {
+    let timeout = Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { 2 });
+    let deadline = Instant::now() + timeout;
+    while let Ok(None) = child.try_wait() {
+        if Instant::now() >= deadline {
+            kill_and_reap(child);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn spawn_with_timeout(
@@ -89,13 +121,10 @@ fn spawn_with_timeout(
     command
         .args(["--exact", "tests::keeper_entry", "--nocapture"])
         .stderr(Stdio::inherit());
-    let mut child = command.spawn()?;
+    let child = command.spawn()?;
     drop(inherited);
     if let Err(error) = read_ready(stream, expected, timeout) {
-        let _ = child.kill();
-        // Even a killed child can take time to exit. Reap it asynchronously so
-        // a failed startup cannot leave the caller waiting without a bound.
-        reap_when_exited(child);
+        kill_and_reap(child);
         return Err(error);
     }
     Ok(child)
@@ -113,7 +142,11 @@ pub(crate) fn write_ready(stream: &mut impl Write, tag: &[u8; 4]) -> io::Result<
     stream.write_all(&ready)
 }
 
-fn read_ready(stream: &mut UnixStream, expected: &[u8; 4], timeout: Duration) -> io::Result<()> {
+pub(crate) fn read_ready(
+    stream: &mut UnixStream,
+    expected: &[u8; 4],
+    timeout: Duration,
+) -> io::Result<()> {
     let previous_timeout = stream.read_timeout()?;
     let deadline = Instant::now() + timeout;
     let handshake = (|| {
